@@ -1,9 +1,11 @@
 package main
 
+import "C"
 import (
 	"encoding/xml"
 	"flag"
 	"fmt"
+	"github.com/digitalocean/go-libvirt/socket/dialers"
 	"net"
 	"net/http"
 	"time"
@@ -150,6 +152,15 @@ var (
 		[]string{"domain", "instanceName", "instanceId", "flavorName", "userName", "userId", "projectName", "projectId", "host", "source_bridge", "target_device"},
 		nil)
 
+	libvirtMetadataTitleDesc = prometheus.NewDesc(
+		prometheus.BuildFQName("libvirt", "domain_metadata", "title"),
+		"The title from the domain",
+		[]string{"domain", "title"},
+		nil,
+	)
+
+	withoutDomainTitle = false
+
 	domainState = map[libvirt_schema.DomainState]string{
 		libvirt_schema.DOMAIN_NOSTATE:     "no state",
 		libvirt_schema.DOMAIN_RUNNING:     "the domain is running",
@@ -195,7 +206,7 @@ func NewLibvirtExporter(uri string, driver libvirt.ConnectURI) (*LibvirtExporter
 	}, nil
 }
 
-// DomainFromLibvirt retrives all domains from the libvirt socket and enriches them with some meta information.
+// DomainsFromLibvirt DomainFromLibvirt retrives all domains from the libvirt socket and enriches them with some meta information.
 func DomainsFromLibvirt(l *libvirt.Libvirt) ([]domainMeta, error) {
 	domains, _, err := l.ConnectListAllDomains(1, 0)
 	if err != nil {
@@ -249,7 +260,7 @@ func CollectFromLibvirt(ch chan<- prometheus.Metric, uri string, driver libvirt.
 	}
 	defer conn.Close()
 
-	l := libvirt.New(conn)
+	l := libvirt.NewWithDialer(dialers.NewAlreadyConnected(conn))
 	if err = l.ConnectToURI(driver); err != nil {
 		logger.Error("failed to connect", zap.Error(err))
 		return err
@@ -331,11 +342,43 @@ func CollectDomain(ch chan<- prometheus.Metric, l *libvirt.Libvirt, domain domai
 		return nil
 	}
 
-	for _, collectFunc := range []collectFunc{CollectDomainBlockDeviceInfo, CollectDomainNetworkInfo, CollectDomainDomainStatInfo} {
+	for _, collectFunc := range []collectFunc{CollectDomainBlockDeviceInfo, CollectDomainNetworkInfo, CollectDomainDomainStatInfo, CollectDomainMetaTitleInfo} {
 		if err = collectFunc(ch, l, domain, promLabels); err != nil {
 			logger.Warn("failed to collect some domain info", zap.Error(err))
 		}
 	}
+
+	return nil
+}
+
+func CollectDomainMetaTitleInfo(ch chan<- prometheus.Metric, l *libvirt.Libvirt, domain domainMeta, labels []string) (err error) {
+
+	if withoutDomainTitle {
+		return nil
+	}
+	// https://libvirt.org/html/libvirt-libvirt-domain.html
+	const (
+		// VIR_DOMAIN_METADATA_TITLE
+		domainMetaDataTile = 1
+	)
+
+	//VIR_DOMAIN_AFFECT_CURRENT
+	metaDataTitle, err := l.DomainGetMetadata(
+		domain.libvirtDomain,
+		domainMetaDataTile,
+		nil,
+		libvirt.DomainAffectCurrent,
+	)
+	if err != nil {
+		return err
+	}
+
+	ch <- prometheus.MustNewConstMetric(
+		libvirtMetadataTitleDesc,
+		prometheus.GaugeValue,
+		1,
+		domain.domainName, metaDataTitle,
+	)
 
 	return nil
 }
@@ -543,6 +586,7 @@ func main() {
 		libvirtURI    = flag.String("libvirt.uri", "/var/run/libvirt/libvirt-sock-ro", "Libvirt URI from which to extract metrics.")
 		driver        = flag.String("libvirt.driver", string(libvirt.QEMUSystem), fmt.Sprintf("Available drivers: %s (Default), %s, %s and %s ", libvirt.QEMUSystem, libvirt.QEMUSession, libvirt.XenSystem, libvirt.TestDefault))
 	)
+	flag.BoolVar(&withoutDomainTitle, "no-collector.domain-title", false, "Exposes title of domain")
 	flag.Parse()
 
 	exporter, err := NewLibvirtExporter(*libvirtURI, libvirt.ConnectURI(*driver))
